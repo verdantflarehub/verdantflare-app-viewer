@@ -42,17 +42,3 @@ const declaration = {
 }
 await writeFile(resolve(root, 'asset-index.json'), index)
 await writeFile(resolve(root, 'dashboard-declaration.json'), JSON.stringify(declaration))
-const navigation = {
-  schemaVersion: 2,
-  appId: 'viewer',
-  appVersion: version,
-  artifactDigest: declaration.dashboard.artifactDigest,
-  entry: {
-    entryId: 'main',
-    title: '片场查看器',
-    iconRef: 'cube',
-    route: '/',
-    accessRuleRef: 'viewer-read',
-  },
-}
-await writeFile(resolve(root, 'navigation-declaration.json'), JSON.stringify(navigation))
