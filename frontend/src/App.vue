@@ -934,7 +934,9 @@ async function takeCleanScreenshot(): Promise<void> {
   }
   captures.value = [item, ...captures.value.slice(0, 7)]
   if (typeof window !== 'undefined') {
-    ;(window as Window & { __VIEWER_LAST_EXPORT__?: SetReviewCameraExport }).__VIEWER_LAST_EXPORT__ = cameraExport
+    const w = window as Window & { __VIEWER_LAST_EXPORT__?: SetReviewCameraExport; __VIEWER_LAST_EXPORT_PNG__?: string }
+    w.__VIEWER_LAST_EXPORT__ = cameraExport
+    w.__VIEWER_LAST_EXPORT_PNG__ = shot.dataUrl
   }
   await openInHostLightbox(item)
 }
