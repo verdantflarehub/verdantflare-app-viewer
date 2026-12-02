@@ -57,6 +57,13 @@ export interface SetFileChecksum {
   sha256: string
   bytes: number
   mime: string
+  role?: string
+  transform?: number[][]
+}
+
+export interface SetSplatFile extends SetFileChecksum {
+  path: string
+  role: 'splat'
 }
 
 export type SetPackageKind = 'world_empty' | 'project_state' | 'setup'
@@ -86,7 +93,7 @@ export interface SetCastMember {
 }
 
 export interface SetPackageManifest {
-  schema_version: '1.0' | '1.1'
+  schema_version: '1.0' | '1.1' | '1.2'
   kind: SetPackageKind
   lineage: SetLineage
   cast: SetCastMember[]
@@ -105,6 +112,7 @@ export interface SetPackageManifest {
   cameras: SetCamera[]
   lighting_presets: SetLightingPreset[]
   files: Record<string, SetFileChecksum>
+  splat?: SetSplatFile
 }
 
 export interface ViewerRouteTarget {
@@ -171,12 +179,15 @@ export function validateSetManifest(raw: unknown): SetPackageManifest {
     throw new Error('set.json 必须为 JSON 对象。')
   }
   const doc = raw as Record<string, unknown>
-  if (doc.schema_version !== '1.0' && doc.schema_version !== '1.1') {
-    throw new Error(`不支持的片场包 schema_version: ${String(doc.schema_version)}`)
+  if (doc.schema_version !== '1.0' && doc.schema_version !== '1.1' && doc.schema_version !== '1.2') {
+    throw new Error(`UNSUPPORTED_SCHEMA_VERSION: 不支持的片场包 schema_version: ${String(doc.schema_version)}`)
   }
-  const schemaVersion = doc.schema_version as '1.0' | '1.1'
+  const schemaVersion = doc.schema_version as '1.0' | '1.1' | '1.2'
   if (schemaVersion === '1.0' && (doc.kind !== undefined || doc.lineage !== undefined || doc.cast !== undefined)) {
     throw new Error('schema_version 1.0 的片场包不得包含 v1.1 字段 kind / lineage / cast。')
+  }
+  if (doc.chunks !== undefined || doc.lod !== undefined) {
+    throw new Error('INVALID_SET_PACKAGE: v1.2 一期不得包含无语义预留字段 chunks / lod。')
   }
 
   const setId = String(doc.set_id || doc.package_id || '').trim()
@@ -454,37 +465,69 @@ export function validateSetManifest(raw: unknown): SetPackageManifest {
     })
   }
 
-  // Normalize files (supports both Record<string, SetFileChecksum> and Array<{path, sha256, size, mime}>)
+  // Normalize files (supports both Record<string, SetFileChecksum> and Array<{path, sha256, size, mime, role?, transform?}>)
+  const MAX_FILES = 32
+  const MAX_SPZ_BYTES = 128 * 1024 * 1024
+  const MAX_V12_TOTAL_BYTES = 160 * 1024 * 1024
+  const ALLOWED_SPLAT_MIMES = new Set(['model/spz', 'application/octet-stream'])
   const normFiles: Record<string, SetFileChecksum> = {}
+  let splatFile: SetSplatFile | undefined
+  let totalBytes = 0
+
+  const registerFile = (pathStr: string, rawObj: Record<string, unknown>) => {
+    if ('size_bytes' in rawObj) {
+      throw new Error(`INVALID_SET_PACKAGE: files[${pathStr}] 必须使用 size 而非 size_bytes。`)
+    }
+    const sha = String(rawObj?.sha256 || '')
+    const bytes = Number(rawObj?.bytes ?? rawObj?.size ?? 0)
+    const mime = String(rawObj?.mime || 'application/octet-stream')
+    const role = typeof rawObj?.role === 'string' ? rawObj.role : undefined
+    if (!pathStr || !SHA256_RE.test(sha) || !(bytes > 0)) {
+      throw new Error(`set.json files[${pathStr}] 校验和或字节数无效。`)
+    }
+    const entry: SetFileChecksum = { sha256: sha, bytes, mime }
+    if (role) entry.role = role
+    if (role === 'splat') {
+      if (schemaVersion !== '1.2') {
+        throw new Error('INVALID_SET_PACKAGE: role="splat" 仅允许在 schema_version 1.2 中出现。')
+      }
+      if (!pathStr.toLowerCase().endsWith('.spz')) {
+        throw new Error('INVALID_SET_PACKAGE: v1.2 交付包 splat 文件仅允许 .spz 格式。')
+      }
+      if (!ALLOWED_SPLAT_MIMES.has(mime)) {
+        throw new Error(`INVALID_SET_PACKAGE: 非法的 splat MIME: ${mime}`)
+      }
+      if (bytes > MAX_SPZ_BYTES) {
+        throw new Error(`PACKAGE_SIZE_EXCEEDED: splat 单文件 ${bytes} 超过 128 MiB 上限。`)
+      }
+      if (rawObj.transform !== undefined) {
+        const t = rawObj.transform
+        if (!Array.isArray(t) || t.length !== 4 || t.some((r) => !Array.isArray(r) || r.length !== 4)) {
+          throw new Error('INVALID_SET_PACKAGE: splat transform 必须为 4x4 行主序矩阵。')
+        }
+        entry.transform = t as number[][]
+      }
+      splatFile = { ...entry, path: pathStr, role: 'splat' }
+    }
+    normFiles[pathStr] = entry
+    totalBytes += bytes
+  }
+
   if (Array.isArray(doc.files)) {
     for (const item of doc.files) {
-      const f = item as Record<string, unknown>
-      const pathStr = String(f?.path || '')
-      const sha = String(f?.sha256 || '')
-      const bytes = Number(f?.bytes ?? f?.size ?? 0)
-      if (!pathStr || !SHA256_RE.test(sha) || !(bytes > 0)) {
-        throw new Error(`set.json files[${pathStr}] 校验和或字节数无效。`)
-      }
-      normFiles[pathStr] = {
-        sha256: sha,
-        bytes,
-        mime: String(f?.mime || 'application/octet-stream'),
-      }
+      const f = (item || {}) as Record<string, unknown>
+      registerFile(String(f?.path || ''), f)
     }
   } else if (doc.files && typeof doc.files === 'object') {
     for (const [relPath, rawEntry] of Object.entries(doc.files as Record<string, unknown>)) {
-      const entry = rawEntry as Record<string, unknown>
-      const sha = String(entry?.sha256 || '')
-      const bytes = Number(entry?.bytes ?? entry?.size ?? 0)
-      if (!entry || !SHA256_RE.test(sha) || !(bytes > 0)) {
-        throw new Error(`set.json files[${relPath}] 校验和或字节数无效。`)
-      }
-      normFiles[relPath] = {
-        sha256: sha,
-        bytes,
-        mime: String(entry?.mime || 'application/octet-stream'),
-      }
+      registerFile(relPath, (rawEntry || {}) as Record<string, unknown>)
     }
+  }
+  if (Object.keys(normFiles).length > MAX_FILES) {
+    throw new Error(`PACKAGE_SIZE_EXCEEDED: 片场包文件数超过 ${MAX_FILES} 上限。`)
+  }
+  if (schemaVersion === '1.2' && totalBytes > MAX_V12_TOTAL_BYTES) {
+    throw new Error(`PACKAGE_SIZE_EXCEEDED: v1.2 片场包总大小 ${totalBytes} 超过 160 MiB 上限。`)
   }
   if (!normFiles['scene.glb'] || !normFiles['poster.png']) {
     throw new Error('set.json files 缺少 scene.glb 或 poster.png 记录。')
@@ -521,6 +564,7 @@ export function validateSetManifest(raw: unknown): SetPackageManifest {
     cameras: normCameras,
     lighting_presets: normPresets,
     files: normFiles,
+    ...(splatFile ? { splat: splatFile } : {}),
   }
 }
 

@@ -27,7 +27,8 @@ import {
   stepFirstPersonWalk,
   validateSetManifest,
 } from './set-package.ts'
-import { type BrowseMode, GlbViewportRenderer, type ViewportMetrics } from './glb-renderer.ts'
+import { type BrowseMode, ThreeSparkViewportRenderer, type ViewportMetrics } from './three-spark-renderer.ts'
+import { type SetReviewCameraExport, type ViewerRenderMode, buildSetReviewCameraExport } from './splat-renderer.ts'
 
 type ViewState = 'loading' | 'empty' | 'error' | 'ready'
 
@@ -38,6 +39,7 @@ interface CapturedShot {
   presetId: string
   dataUrl: string
   bytes: ArrayBuffer
+  cameraExport: SetReviewCameraExport
   createdAt: string
 }
 
@@ -96,6 +98,9 @@ const activePresetId = ref<string>('saw-fluorescent')
 const currentFrame = ref<number>(1)
 const overlayEnabled = ref<boolean>(false)
 const overlayOpacity = ref<number>(0.45)
+const renderMode = ref<ViewerRenderMode>('whitebox')
+const hasSplat = ref<boolean>(false)
+const loopPaused = ref<boolean>(false)
 const deepLinkCopied = ref<boolean>(false)
 
 // Orbit / Walk camera state
@@ -111,7 +116,7 @@ const activeKeys = new Set<string>()
 
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 const safeFrameBoxEl = ref<HTMLElement | null>(null)
-let renderer: GlbViewportRenderer | null = null
+let renderer: ThreeSparkViewportRenderer | null = null
 let rafId = 0
 let lastTickMs = 0
 let pointerDown = false
@@ -417,11 +422,29 @@ async function loadFromLocalPackage(baseUrl: string, initialCameraId: string, re
   const scene = parseGlbScene(glbBytes)
   parsedScene.value = scene
 
+  let spzBytes: ArrayBuffer | null = null
+  if (validated.schema_version === '1.2' && validated.splat) {
+    loadingMessage.value = '阶段 2/3：正在加载 3DGS .spz 写实资产并核验哈希...'
+    const spzRel = validated.splat.path
+    const spzResp = await fetch(`${baseUrl}/${spzRel}`, { cache: 'no-store' })
+    if (!spzResp.ok) {
+      throw new ViewerLoadError('CONTENT_FETCH_FAILED', `${spzRel} 加载失败。`, spzResp.status)
+    }
+    const rawSpz = await spzResp.arrayBuffer()
+    const spzHash = await sha256Hex(rawSpz)
+    if (validated.files[spzRel] && spzHash !== validated.files[spzRel].sha256) {
+      throw new ViewerLoadError('HASH_MISMATCH', `${spzRel} SHA-256 哈希校验未通过。`, 502)
+    }
+    spzBytes = rawSpz
+  }
+
+  hasSplat.value = Boolean(spzBytes)
+  renderMode.value = spzBytes ? 'realistic' : 'whitebox'
   loadingStage.value = 3
   loadingProgress.value = 100
   viewState.value = 'ready'
   await nextTick()
-  await mountViewportRenderer(scene, validated.cameras, rendererHint)
+  await mountViewportRenderer(glbBytes, scene, validated.cameras, rendererHint, spzBytes, validated.splat?.transform)
   sceneReadyMs.value = Math.round(performance.now() - t0)
   void ensureCameraThumbnailLoaded(activeCamera.value)
   publishPerfReport()
@@ -584,11 +607,32 @@ async function loadFromTarget(): Promise<void> {
     const scene = parseGlbScene(glbBin.bytes)
     parsedScene.value = scene
 
+    let spzBytes: ArrayBuffer | null = null
+    if (validated.schema_version === '1.2' && validated.splat) {
+      const spzRel = validated.splat.path
+      const spzFile = pkg.files[spzRel]
+      if (!spzFile) {
+        throw new ViewerLoadError('SET_PACKAGE_INCOMPLETE', `片场包缺少 ${spzRel}。`, 422)
+      }
+      loadingMessage.value = `阶段 2/3：正在经 artifact.read 下载并校验 ${spzRel}...`
+      const spzBin = await loadArtifactBinary(
+        sdk,
+        spzFile.content_ref,
+        pkg.access,
+        validated.files[spzRel]?.sha256,
+        128 * 1024 * 1024,
+        abortController.signal
+      )
+      spzBytes = spzBin.bytes
+    }
+
+    hasSplat.value = Boolean(spzBytes)
+    renderMode.value = spzBytes ? 'realistic' : 'whitebox'
     loadingStage.value = 3
     loadingProgress.value = 100
     viewState.value = 'ready'
     await nextTick()
-    await mountViewportRenderer(scene, validated.cameras, routeTarget.rendererHint)
+    await mountViewportRenderer(glbBin.bytes, scene, validated.cameras, routeTarget.rendererHint, spzBytes, validated.splat?.transform)
     sceneReadyMs.value = Math.round(performance.now() - t0)
     void ensureCameraThumbnailLoaded(activeCamera.value)
     publishPerfReport()
@@ -612,20 +656,29 @@ function handleLoadError(err: unknown): void {
 }
 
 async function mountViewportRenderer(
+  glbBytes: ArrayBuffer,
   scene: ParsedGlbScene,
   cameras: SetCamera[],
-  rendererHint: 'auto' | 'webgl2'
+  rendererHint: 'auto' | 'webgl2',
+  spzBytes?: ArrayBuffer | null,
+  splatTransform?: number[][]
 ): Promise<void> {
   if (!canvasEl.value) return
   renderer?.dispose()
-  renderer = new GlbViewportRenderer(canvasEl.value)
+  renderer = new ThreeSparkViewportRenderer(canvasEl.value)
   await renderer.init(rendererHint)
-  await renderer.loadScene(scene, cameras)
+  await renderer.loadScene(glbBytes, scene, cameras, spzBytes, splatTransform)
   startRenderLoop()
 }
 
 function startRenderLoop(): void {
   cancelAnimationFrame(rafId)
+  if (typeof document !== 'undefined' && document.hidden) {
+    loopPaused.value = true
+    publishPerfReport()
+    return
+  }
+  loopPaused.value = false
   lastTickMs = performance.now()
   const tick = (now: number) => {
     const dtSec = Math.min(0.1, Math.max(0.001, (now - lastTickMs) / 1000))
@@ -685,6 +738,8 @@ function startRenderLoop(): void {
         far: pose.far,
         preset: activePreset.value,
         showHelpers: browseMode.value !== 'camera',
+        renderMode: renderMode.value,
+        overlayOpacity: overlayOpacity.value,
       })
       publishPerfReport()
     }
@@ -698,6 +753,10 @@ function publishPerfReport(): void {
   const w = window as Window & { __VIEWER_PERF_REPORT__?: Record<string, unknown> }
   w.__VIEWER_PERF_REPORT__ = {
     setId: manifest.value?.set_id || '',
+    schemaVersion: manifest.value?.schema_version || '',
+    hasSplat: hasSplat.value,
+    renderMode: renderMode.value,
+    loopPaused: loopPaused.value,
     firstScreenTtiMs: firstScreenTtiMs.value,
     sceneReadyMs: sceneReadyMs.value,
     backend: metrics.value.backend,
@@ -826,6 +885,8 @@ async function takeCleanScreenshot(): Promise<void> {
   const camAspect = cam?.aspect_ratio && cam.aspect_ratio > 0 ? cam.aspect_ratio : 16 / 9
   const isIndoor = Math.max(manifest.value.bounds.size[0], manifest.value.bounds.size[2]) <= 25
   const camId = browseMode.value === 'camera' ? activeCameraId.value : browseMode.value.toUpperCase()
+  const capW = 1920
+  const capH = Math.round(1920 / camAspect)
   const shot = await renderer.captureCleanScreenshot({
     cameraPos: pose.position,
     cameraTarget: pose.target,
@@ -840,8 +901,25 @@ async function takeCleanScreenshot(): Promise<void> {
     near: pose.near,
     far: pose.far,
     preset: activePreset.value,
-    width: 1920,
-    height: Math.round(1920 / camAspect),
+    renderMode: renderMode.value,
+    overlayOpacity: overlayOpacity.value,
+    width: capW,
+    height: capH,
+  })
+  const safeCamId = camId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'FREE'
+  const cameraExport = buildSetReviewCameraExport({
+    cameraId: safeCamId,
+    position: pose.position,
+    target: pose.target,
+    up: pose.up,
+    fovYDeg: pose.fovY,
+    width: capW,
+    height: capH,
+    clipNearM: pose.near,
+    clipFarM: pose.far,
+    packageId: manifest.value.set_id,
+    schemaVersion: manifest.value.schema_version,
+    renderMode: renderMode.value,
   })
   const title = `${manifest.value.title} · ${camId} · ${activePreset.value.label}`
   const item: CapturedShot = {
@@ -851,9 +929,13 @@ async function takeCleanScreenshot(): Promise<void> {
     presetId: activePreset.value.id,
     dataUrl: shot.dataUrl,
     bytes: shot.bytes,
+    cameraExport,
     createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
   }
   captures.value = [item, ...captures.value.slice(0, 7)]
+  if (typeof window !== 'undefined') {
+    ;(window as Window & { __VIEWER_LAST_EXPORT__?: SetReviewCameraExport }).__VIEWER_LAST_EXPORT__ = cameraExport
+  }
   await openInHostLightbox(item)
 }
 
@@ -871,8 +953,34 @@ async function openInHostLightbox(item: CapturedShot): Promise<void> {
 function downloadCapture(item: CapturedShot): void {
   const a = document.createElement('a')
   a.href = item.dataUrl
-  a.download = `${manifest.value?.set_id || 'set'}_${item.cameraId}_${item.presetId}.png`
+  a.download = `${manifest.value?.set_id || 'set'}_${item.cameraId}_render_rgb.png`
   a.click()
+}
+
+function downloadCameraJson(item: CapturedShot): void {
+  const blob = new Blob([JSON.stringify(item.cameraExport, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${manifest.value?.set_id || 'set'}_${item.cameraId}_camera.json`
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function setRenderMode(next: ViewerRenderMode): void {
+  renderMode.value = !hasSplat.value && next !== 'whitebox' ? 'whitebox' : next
+  publishPerfReport()
+}
+
+function onVisibilityChange(): void {
+  if (typeof document === 'undefined') return
+  if (document.hidden) {
+    cancelAnimationFrame(rafId)
+    loopPaused.value = true
+    publishPerfReport()
+  } else if (renderer && viewState.value === 'ready') {
+    startRenderLoop()
+  }
 }
 
 function openCatalogItem(entry: CatalogEntry, setId: string): void {
@@ -1006,6 +1114,7 @@ onMounted(() => {
   window.addEventListener('keyup', onKeyUp)
   window.addEventListener('pointerup', onPointerUp)
   window.addEventListener('resize', onViewportResize)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   try {
     window.top?.addEventListener('resize', onViewportResize)
   } catch {
@@ -1029,6 +1138,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keyup', onKeyUp)
   window.removeEventListener('pointerup', onPointerUp)
   window.removeEventListener('resize', onViewportResize)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   try {
     window.top?.removeEventListener('resize', onViewportResize)
   } catch {
@@ -1191,6 +1301,26 @@ onBeforeUnmount(() => {
                 <button type="button" :class="{ on: browseMode === 'orbit' }" data-testid="mode-orbit" @click="switchMode('orbit')">环绕</button>
                 <button type="button" :class="{ on: browseMode === 'walk' }" data-testid="mode-walk" @click="switchMode('walk')">漫游</button>
               </div>
+
+              <template v-if="hasSplat">
+                <div class="dock-divider" />
+                <div class="seg" role="group" aria-label="渲染层模式" data-testid="render-mode-group">
+                  <button type="button" :class="{ on: renderMode === 'realistic' }" data-testid="render-realistic" @click="setRenderMode('realistic')">写实</button>
+                  <button type="button" :class="{ on: renderMode === 'whitebox' }" data-testid="render-whitebox" @click="setRenderMode('whitebox')">白模</button>
+                  <button type="button" :class="{ on: renderMode === 'overlay' }" data-testid="render-overlay" @click="setRenderMode('overlay')">叠图</button>
+                </div>
+                <input
+                  v-if="renderMode === 'overlay'"
+                  v-model.number="overlayOpacity"
+                  class="dock-range"
+                  type="range"
+                  min="0.1"
+                  max="0.95"
+                  step="0.05"
+                  aria-label="白模叠图透明度"
+                  data-testid="splat-overlay-opacity"
+                >
+              </template>
 
               <template v-if="browseMode === 'camera' && activeCamera?.frame_range">
                 <div class="dock-divider" />
@@ -1373,7 +1503,8 @@ onBeforeUnmount(() => {
                 <span>{{ shot.cameraId }}</span>
               </button>
             </div>
-            <button v-if="captures.length" type="button" class="vf-btn" @click="downloadCapture(captures[0])">下载最新截图</button>
+            <button v-if="captures.length" type="button" class="vf-btn" data-testid="btn-download-rgb" @click="downloadCapture(captures[0])">下载 render_rgb.png</button>
+            <button v-if="captures.length" type="button" class="vf-btn" data-testid="btn-download-camera" @click="downloadCameraJson(captures[0])">导出 camera.json（出口 A）</button>
           </template>
 
           <template v-else>
