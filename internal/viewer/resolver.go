@@ -265,7 +265,7 @@ func extractSetPackages(files []manifestFile, fallbackSetID string) (map[string]
 				continue
 			}
 			rel := strings.TrimPrefix(f.Path, prefix)
-			if rel == "set.json" || rel == "scene.glb" || rel == "poster.png" || cameraPNGPath.MatchString(rel) {
+			if rel == "set.json" || rel == "scene.glb" || rel == "poster.png" || (strings.HasSuffix(rel, ".spz") && !strings.Contains(rel, "/")) || cameraPNGPath.MatchString(rel) {
 				pkgFiles[rel] = PackageFile{
 					FileID:      f.ID,
 					Path:        rel,
