@@ -51,6 +51,13 @@ export interface CaptureScreenshotParams {
   height?: number
 }
 
+function toLocalBytes(src: ArrayBuffer): Uint8Array {
+  // Allocate in current JS realm so Wujie cross-realm ArrayBuffers pass Three.js / SparkJS instanceof checks.
+  const local = new Uint8Array(src.byteLength)
+  local.set(new Uint8Array(src))
+  return local
+}
+
 export class ThreeSparkViewportRenderer {
   private readonly canvas: HTMLCanvasElement
   private webglRenderer: THREE.WebGLRenderer | null = null
@@ -173,9 +180,10 @@ export class ThreeSparkViewportRenderer {
     this.parsedMeta = parsed
 
     const loader = new GLTFLoader()
+    const localGlbBuffer = toLocalBytes(glbBytes).buffer
     const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
       loader.parse(
-        glbBytes.slice(0),
+        localGlbBuffer,
         '',
         result => resolve({ scene: result.scene }),
         err => reject(err instanceof Error ? err : new Error(String(err)))
@@ -205,7 +213,7 @@ export class ThreeSparkViewportRenderer {
     this.splatTransformApplied = false
     if (spzBytes && spzBytes.byteLength > 0) {
       const splat = new SplatMesh({
-        fileBytes: new Uint8Array(spzBytes.slice(0)),
+        fileBytes: toLocalBytes(spzBytes),
         fileType: SplatFileType.SPZ,
       })
       splat.name = '__VF_SPLAT_ROOT__'
