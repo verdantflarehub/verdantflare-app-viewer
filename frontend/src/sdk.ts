@@ -238,7 +238,7 @@ export async function loadArtifactBinary(
   contentRef: ContentRef,
   access: AccessScope,
   expectedSha256: string | undefined,
-  maxBytes: number,
+  maxBytes?: number,
   signal?: AbortSignal
 ): Promise<{ bytes: ArrayBuffer; mime: string; sha256: string }> {
   if (!sdk.capabilities?.call) {
@@ -250,6 +250,7 @@ export async function loadArtifactBinary(
     { signal }
   )) as ArtifactDownloadResponse
   const v = dl?.version
+  const hasLimit = typeof maxBytes === 'number' && Number.isFinite(maxBytes)
   if (
     !v ||
     v.store_id !== contentRef.store_id ||
@@ -258,7 +259,7 @@ export async function loadArtifactBinary(
     typeof v.mime !== 'string' ||
     !Number.isSafeInteger(v.size) ||
     v.size < 0 ||
-    v.size > maxBytes ||
+    (hasLimit && v.size > maxBytes) ||
     !/^[a-f0-9]{64}$/.test(v.sha256) ||
     typeof dl.content_path !== 'string'
   ) {
@@ -279,7 +280,7 @@ export async function loadArtifactBinary(
     )
   }
   const bytes = await resp.arrayBuffer()
-  if (bytes.byteLength !== v.size || bytes.byteLength > maxBytes) {
+  if (bytes.byteLength !== v.size || (hasLimit && bytes.byteLength > maxBytes)) {
     throw new ViewerLoadError('SIZE_MISMATCH', '片场资产字节长度与清单不一致。', 502)
   }
   const actualHash = await sha256Hex(bytes)

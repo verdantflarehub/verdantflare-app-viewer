@@ -586,7 +586,7 @@ async function loadFromTarget(): Promise<void> {
       glbFile.content_ref,
       pkg.access,
       validated.files['scene.glb']?.sha256,
-      50 * 1024 * 1024,
+      undefined,
       abortController.signal
     )
     const scene = parseGlbScene(glbBin.bytes)
