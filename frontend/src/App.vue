@@ -505,24 +505,9 @@ async function loadFromTarget(): Promise<void> {
   }
 
   if (routeTarget.sourceKind === 'none') {
-    viewState.value = 'loading'
-    loadingStage.value = 1
-    loadingProgress.value = 40
-    loadingMessage.value = '正在查询当前账号可读的片场包目录...'
-    try {
-      const res = await sdk.app.request(
-        { method: 'GET', path: '/api/v1/sets/catalog' },
-        { signal: abortController.signal }
-      )
-      if (res.status === 200 && res.data && typeof res.data === 'object') {
-        const items = (res.data as { items?: CatalogEntry[] }).items
-        catalogItems.value = Array.isArray(items) ? items : []
-      }
-      viewState.value = 'empty'
-      syncHeight()
-    } catch (err) {
-      handleLoadError(err)
-    }
+    catalogItems.value = []
+    viewState.value = 'empty'
+    syncHeight()
     return
   }
 
@@ -1219,29 +1204,13 @@ onBeforeUnmount(() => {
             <div class="badge-mono">artifact.read · SHA-256 校验</div>
           </section>
 
-          <section v-else-if="viewState === 'empty'" class="state-card" data-testid="state-empty">
-            <h2 class="state-title">选择要检视的片场</h2>
-            <p class="state-desc">片场查看器按固定项目修订或数字世界资产版本打开片场包。</p>
-            <div v-if="catalogItems.length > 0" class="catalog-list">
-              <div
-                v-for="item in catalogItems"
-                :key="`${item.source_kind}-${item.project_id || item.asset_id}`"
-                class="catalog-item"
-              >
-                <div>
-                  <div class="catalog-title">{{ item.title }}</div>
-                  <div class="camera-optics">
-                    {{ item.source_kind === 'project' ? 'Project 固定修订' : 'World 资产版本' }} · {{ item.set_ids.join(', ') }}
-                  </div>
-                </div>
-                <button type="button" class="vf-btn primary" @click="openCatalogItem(item, item.set_ids[0])">打开片场</button>
-              </div>
-            </div>
+          <div v-else-if="viewState === 'empty'" class="empty-air-hint" data-testid="state-empty">
+            <p class="empty-air-text">空片场画布 · 请从「数字世界」或「项目管理」打开片场</p>
             <div class="state-actions">
-              <button type="button" class="vf-btn primary" @click="openExternalApp('project', '/ai_short_drama')">前往短剧项目</button>
-              <button type="button" class="vf-btn" @click="openExternalApp('world', '/')">前往数字世界</button>
+              <button type="button" class="vf-btn primary" @click="openExternalApp('world', '/')">前往数字世界</button>
+              <button type="button" class="vf-btn" @click="openExternalApp('project', '/ai_short_drama')">前往短剧项目</button>
             </div>
-          </section>
+          </div>
 
           <section v-else-if="viewState === 'error'" class="state-card" data-testid="state-error">
             <div class="badge-mono danger">{{ errorCode || 'ERROR' }}</div>
